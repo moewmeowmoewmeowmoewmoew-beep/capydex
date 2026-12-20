@@ -2720,8 +2720,11 @@ function defaultState() {
     equipment: {},           // slotId -> { itemName, quality, surpass, arcana, psionics[4], gems[5] }
     petOwned: [],            // every owned pet as a pet slot (from a player export) — PVP gear suggestions
     legacyOwned: null,       // { heroes: [slot], brands: [slot] } owned (from a player export) — PVP gear suggestions
-    polarizationOwned: {},   // hero/brand name -> polarization level (0-20) of every owned card, equipped or not;
-                             // feeds Hall of Honor's Hero and Imprint points (Collection > Hall of Honor)
+    legacyState: {},         // hero/brand name -> { owned, quality, plus (0-2), pol (0-20) } — the Collection
+                             // record (Collection > Heroes & Brands). Equipped hero/brand slots copy their
+                             // quality/plus/polarization from it (syncLegacySlots), the way mount/artifact
+                             // slots read mountState/artifactState. Polarization feeds Hall of Honor.
+    polarizationOwned: {},   // legacy (before legacyState): hero/brand name -> polarization level; migrated once
     relicPolarization: {},   // relic name -> polarization level (0-20); unlocks at 10★. Mount/artifact
                              // polarization lives in mountState/artifactState (starPol, awakePol), capymon's in
                              // capymon[name].pol. All of it feeds Hall of Honor (Collection > Hall of Honor).
@@ -2829,6 +2832,7 @@ function stateShapeProblems(obj) {
     petOwned: v => Array.isArray(v) && v.every(isObj),
     legacyOwned: v => v == null || isObj(v),
     polarizationOwned: v => v === undefined || allVals(v, isScalar),
+    legacyState: v => v === undefined || allVals(v, x => x == null || isObj(x)),
     relicPolarization: v => v === undefined || allVals(v, isScalar),
     capytool: v => allVals(v, isScalar),
     arcana: v => allVals(v, isScalar),
@@ -3111,6 +3115,131 @@ function applyQualityGradeValue(s, value) {
 function polarizationLevelOptions(entity, current) {
   const max = Math.max(polarizationMaxLevel(entity), Math.min(Number(current) || 0, POLARIZATION_MAX));
   return Array.from({ length: max }, (_, i) => i + 1);
+}
+
+/* ---- Heroes & Brands: the Collection record ----
+   state.legacyState[name] = { owned, quality, plus, pol }. Marking a card
+   owned starts it at its lowest quality in the game files (entry.q[0]),
+   +0, unpolarized. quality = one of entry.q, plus = the +1/+2 grade at that
+   quality, pol = polarization level, which only counts once the card is at
+   its unlock grade (Mythic +2; Starforger Immortal +2). Equipped slots copy
+   these values (syncLegacySlots), so the Calculator and PVP Simulator keep
+   reading heroSlots/brandSlots as before. */
+const HERO_BRAND_PLUS_MAX = 2;
+function legacyEntity(name) {
+  if (!name || typeof DB === 'undefined') return null;
+  return (DB.heroes || []).find(x => x.n === name && x.n !== 'None') || (DB.brands || []).find(x => x.n === name) || null;
+}
+function legacyLowestQuality(e) {
+  return ((e && e.q) || [])[0] || '';
+}
+// Read-only view of a card's record (never creates one).
+function legacyRec(name, st) {
+  const r = ((st || state).legacyState || {})[name];
+  return r && typeof r === 'object' ? r : null;
+}
+function legacyIsOwned(name, st) {
+  const r = legacyRec(name, st);
+  return !!(r && r.owned);
+}
+// Polarization level that actually counts for an owned card (0 if locked).
+function legacyEffectivePol(e, r) {
+  if (!e || !r || !r.owned) return 0;
+  if (!polarizationUnlocked(e, { quality: r.quality, plus: r.plus })) return 0;
+  return clampInt(r.pol, 0, POLARIZATION_MAX);
+}
+// Makes the record valid for its card: a known quality, plus 0-2, pol 0-20.
+function normaliseLegacyRec(e, r) {
+  const qs = (e && e.q) || [];
+  if (!qs.includes(r.quality)) r.quality = legacyLowestQuality(e);
+  r.plus = clampInt(r.plus, 0, HERO_BRAND_PLUS_MAX);
+  r.pol = clampInt(r.pol, 0, POLARIZATION_MAX);
+  return r;
+}
+// Copies each equipped hero/brand's Collection record into its slot, and
+// empties a slot whose card is no longer owned (like an un-owned mount
+// dropping out of the Equipment pickers).
+function syncLegacySlots(st) {
+  st = st || state;
+  if (!st.legacyState) return;
+  ['heroSlots', 'brandSlots'].forEach(key => (st[key] || []).forEach(sl => {
+    if (!sl || !sl.name) return;
+    const r = legacyRec(sl.name, st);
+    if (!r || !r.owned) { sl.name = ''; sl.quality = ''; sl.plus = 0; sl.polarization = 0; return; }
+    const e = legacyEntity(sl.name);
+    sl.quality = r.quality || legacyLowestQuality(e);
+    sl.plus = clampInt(r.plus, 0, HERO_BRAND_PLUS_MAX);
+    sl.polarization = legacyEffectivePol(e, r);
+  }));
+}
+function setLegacyRec(name, patch) {
+  const e = legacyEntity(name);
+  if (!e) return;
+  const map = Object.assign({}, state.legacyState);
+  const r = Object.assign({ owned: false, quality: legacyLowestQuality(e), plus: 0, pol: 0 }, map[name], patch);
+  normaliseLegacyRec(e, r);
+  map[name] = r; // un-owning keeps the quality/grade/polarization, like a mount's stars
+  state.legacyState = map;
+  syncLegacySlots();
+  saveState();
+  render();
+}
+// Adds hero/brand slots ({name, quality, plus, polarization}) to a
+// legacyState map as owned cards; a higher polarization wins.
+function mergeSlotsIntoLegacyState(map, slots) {
+  (slots || []).forEach(s => {
+    if (!s || !s.name) return;
+    const e = legacyEntity(s.name);
+    if (!e) return;
+    const prev = map[s.name] || {};
+    const pol = Math.max(clampInt(s.polarization, 0, POLARIZATION_MAX), clampInt(prev.pol, 0, POLARIZATION_MAX));
+    map[s.name] = normaliseLegacyRec(e, {
+      owned: true,
+      quality: s.quality || prev.quality,
+      plus: slotPlusGrade(s),
+      pol,
+    });
+  });
+  return map;
+}
+// One-time move from the old storage (Hall of Honor's owned polarization
+// list, the export's owned list, equipped slots) into legacyState. Runs
+// again only for saves that predate it (e.g. an older backup restored).
+function migrateLegacyToCollection() {
+  if (state._legacyMigrated || typeof DB === 'undefined') return;
+  const map = Object.assign({}, state.legacyState);
+  const lo = state.legacyOwned || {};
+  mergeSlotsIntoLegacyState(map, [...(lo.heroes || []), ...(lo.brands || [])]);
+  Object.entries(state.polarizationOwned || {}).forEach(([n, v]) => {
+    const e = legacyEntity(n);
+    const lv = clampInt(v, 0, POLARIZATION_MAX);
+    if (!e || !lv) return;
+    const uq = polarizationUnlockQuality(e);
+    const prev = map[n];
+    if (prev && prev.quality === uq && prev.plus >= 2 && prev.pol >= lv) return;
+    map[n] = normaliseLegacyRec(e, { owned: true, quality: (e.q || []).includes(uq) ? uq : (prev || {}).quality, plus: 2, pol: Math.max(lv, (prev || {}).pol || 0) });
+  });
+  mergeSlotsIntoLegacyState(map, [...(state.heroSlots || []), ...(state.brandSlots || [])]);
+  state.legacyState = map;
+  state._legacyMigrated = true;
+  syncLegacySlots();
+  saveState();
+}
+// Owned heroes and brands as slot-shaped lists ({name, quality, plus,
+// polarization}) for the PVP Simulator's suggestions: from the Collection
+// record, or an older save's export list.
+function legacyOwnedLists(st) {
+  const ls = st && st.legacyState;
+  if (ls && Object.values(ls).some(r => r && r.owned)) {
+    const out = { heroes: [], brands: [] };
+    [['heroes', DB.heroes], ['brands', DB.brands]].forEach(([k, pool]) => (pool || []).forEach(e => {
+      const r = ls[e.n];
+      if (e.n === 'None' || !r || !r.owned) return;
+      out[k].push({ name: e.n, quality: r.quality || legacyLowestQuality(e), plus: clampInt(r.plus, 0, HERO_BRAND_PLUS_MAX), polarization: legacyEffectivePol(e, r) });
+    }));
+    return out;
+  }
+  return (st && st.legacyOwned) || null;
 }
 
 // Pet trait values come as a number ("value") or, for fixed traits, as
@@ -3424,10 +3553,16 @@ function convertPlayerExport(exp) {
       heroes: leg.owned.filter(o => heroG.has(Number(o.id))).map(o => legacySlot(o, DB.heroes, 'Heroes', true)).filter(x => x.name),
       brands: leg.owned.filter(o => brandG.has(Number(o.id))).map(o => legacySlot(o, DB.brands, 'Brands', true)).filter(x => x.name),
     };
-    // The export lists every owned card, so it replaces the owned polarization list.
+    // The export lists every owned card, so it replaces the owned polarization list
+    // and the Collection's Heroes & Brands record.
     next.polarizationOwned = {};
     [...next.legacyOwned.heroes, ...next.legacyOwned.brands].forEach(x => { if (x.polarization > 0) next.polarizationOwned[x.name] = x.polarization; });
+    next.legacyState = mergeSlotsIntoLegacyState({}, [...next.legacyOwned.heroes, ...next.legacyOwned.brands, ...next.heroSlots, ...next.brandSlots]);
+    next._legacyMigrated = true;
+    counts.push(['Owned heroes & brands', Object.keys(next.legacyState).length]);
     counts.push(['Polarized heroes & brands', Object.keys(next.polarizationOwned).length]);
+  } else {
+    next.legacyState = mergeSlotsIntoLegacyState(Object.assign({}, next.legacyState), [...next.heroSlots, ...next.brandSlots]);
   }
   counts.push(['Adventurer, heroes & brands', (next.adventurerSlot.name ? 1 : 0) + next.heroSlots.filter(s => s.name).length + next.brandSlots.filter(s => s.name).length]);
 
@@ -3751,6 +3886,8 @@ function convertCapycalcExport(cc) {
   [...next.heroSlots, ...next.brandSlots].forEach(x => {
     if (x.name && x.polarization > (Number(next.polarizationOwned[x.name]) || 0)) next.polarizationOwned[x.name] = x.polarization;
   });
+  // The equipped cards become (or update) owned cards in Collection > Heroes & Brands.
+  next.legacyState = mergeSlotsIntoLegacyState(Object.assign({}, next.legacyState), [...next.heroSlots, ...next.brandSlots]);
   if (next.heroSlots.some(s => s.name) || next.brandSlots.some(s => s.name)) {
     notes.push(`Heroes & brands: ${[...next.heroSlots, ...next.brandSlots].filter(s => s.name).map(s => `${s.name} (${s.quality})`).join(', ')} — Capycalc numbers these by position, so please check the names and qualities.`);
   }
@@ -4474,10 +4611,12 @@ const COLLECTION_SECTIONS = [
   { id: 'arcana', label: 'Arcana', build: renderArcanaSection, sub: () => [{ tier: 'Equipment', slug: 'equipment' }, { tier: 'Pets', slug: 'pets' }], clearAll: () => { state.arcana = {}; saveState(); render(); } },
   { id: 'mounts', label: 'Mounts', build: () => renderMountsOrArtifacts('mounts'), sub: () => buildTierGroups(DB.mounts.filter(x => x.n !== 'None')), clearAll: () => clearAllMountsOrArtifacts('mounts') },
   { id: 'artifacts', label: 'Artifacts', build: () => renderMountsOrArtifacts('artifacts'), sub: () => buildTierGroups(DB.artifacts.filter(x => x.n !== 'None')), clearAll: () => clearAllMountsOrArtifacts('artifacts') },
+  { id: 'heroes-brands', label: 'Heroes & Brands', build: buildHeroesBrandsSection, sub: () => HERO_BRAND_GROUPS.map(g => ({ tier: g.label, slug: g.slug })), clearAll: () => clearAllHeroesBrands() },
   { id: 'fashion', label: 'Fashion Level', build: buildFashionSectionContent, clearAll: () => { state.fashionLevel = 0; saveState(); render(); } },
-  { id: 'hall-of-honor', label: 'Hall of Honor', build: buildHallOfHonorSection, clearAll: () => { state.polarizationOwned = {}; saveState(); render(); } },
   { id: 'capymon', label: 'Capymon Cards', build: buildCapymonSectionContent, clearAll: () => { state.capymon = {}; saveState(); render(); } },
   { id: 'homestead', label: 'Homestead', build: buildHomesteadSectionContent, clearAll: () => { state.homestead = {}; saveState(); render(); } },
+  // Read-only: totals what's set on each mount, artifact, relic, capymon card, hero and brand.
+  { id: 'hall-of-honor', label: 'Hall of Honor', build: buildHallOfHonorSection },
 ];
 
 function parseFashionNoteStats(note) {
@@ -4543,12 +4682,10 @@ function buildFashionSectionContent() {
 // milestone reached adds its stats — they add up, the way Fashion Level does.
 // (A card's own polarization stats still only count while it's equipped.)
 // Data: DB.hall_of_honor from hall_of_honor.json, read from the game's
-// tbhallhonor_main / tbhallhonor_levelreward. Hero and Imprint points come
-// from the owned heroes/brands list in this section; Mount, Relic
-// (artifacts), Collection (relics) and Capymon points come from each owned
-// item's polarization, set on its own card in Collection.
-let polarizationSearch = '';
-const POLARIZATION_BRAND_GROUP_BY_GID = { 64: 'SP Brands', 63: 'SS Brands', 62: 'S Brands', 61: 'A Brands' };
+// tbhallhonor_main / tbhallhonor_levelreward. The section is read-only:
+// Hero and Imprint points come from Collection > Heroes & Brands; Mount,
+// Relic (artifacts), Collection (relics) and Capymon points come from each
+// owned item's polarization, set on its own card in Collection.
 const HALL_OF_HONOR_FROM_OWNED = new Set(['heroes', 'brands']);
 const HALL_OF_HONOR_SITE_NAME = { artifacts: 'Artifacts', relics: 'Relics', brands: 'Brands' };
 const HALL_OF_HONOR_SOURCE_TEXT = {
@@ -4556,9 +4693,10 @@ const HALL_OF_HONOR_SOURCE_TEXT = {
   artifacts: 'from Star and Awakening Polarization on your artifacts (Collection > Artifacts)',
   relics: 'from polarization on your relics (Collection > Relics)',
   capymon: 'from polarization on your capymon cards (Collection > Capymon Cards)',
-  heroes: 'from your heroes below',
-  brands: 'from your brands below',
+  heroes: 'from polarization on your heroes (Collection > Heroes & Brands)',
+  brands: 'from polarization on your brands (Collection > Heroes & Brands)',
 };
+const HALL_OF_HONOR_SECTION_ID = { mounts: 'mounts', artifacts: 'artifacts', relics: 'relics', capymon: 'capymon', heroes: 'heroes-brands', brands: 'heroes-brands' };
 
 /* ---- Item polarization: mounts, artifacts, relics, capymon ----
    DB.hall_of_honor.polarization[kind] = { tracks, items: { id: [type per
@@ -4673,25 +4811,26 @@ function renderItemPolarizationRows(kind, item) {
   return rows;
 }
 
-function polarizableEntities() {
-  return [
-    ...(DB.heroes || []).filter(h => h.n !== 'None' && polarizationMaxLevel(h) > 0).map(e => ({ e, kind: 'heroes' })),
-    ...(DB.brands || []).filter(b => polarizationMaxLevel(b) > 0).map(e => ({ e, kind: 'brands' })),
-  ];
-}
-function polarizationGroupLabel(x) {
-  if (x.kind === 'heroes') return 'Heroes';
-  return POLARIZATION_BRAND_GROUP_BY_GID[Math.floor(Number(x.e.gid) / 100)] || 'Brands';
-}
-// Owned level per card name: the Collection list, raised to any equipped
-// slot's level (an equipped card is an owned card). Reads the global state,
-// so it also works while the Calculator/PVP sim swaps a build in.
+// Polarization level per owned card name, from Collection > Heroes & Brands
+// (only cards at their unlock grade count). Saves without that record (an
+// older build swapped in by the PVP sim) fall back to the old owned list.
+// Any equipped slot raises its card's level (an equipped card is owned).
+// Reads the global state, so it also works while the Calculator/PVP sim
+// swaps a build in.
 function ownedPolarizationLevels() {
   const out = {};
-  Object.entries(state.polarizationOwned || {}).forEach(([n, v]) => {
-    const lv = clampInt(v, 0, POLARIZATION_MAX);
-    if (lv) out[n] = lv;
-  });
+  const ls = state.legacyState;
+  if (ls && Object.keys(ls).length) {
+    Object.keys(ls).forEach(n => {
+      const lv = legacyEffectivePol(legacyEntity(n), ls[n]);
+      if (lv) out[n] = lv;
+    });
+  } else {
+    Object.entries(state.polarizationOwned || {}).forEach(([n, v]) => {
+      const lv = clampInt(v, 0, POLARIZATION_MAX);
+      if (lv) out[n] = lv;
+    });
+  }
   [['heroSlots', DB.heroes], ['brandSlots', DB.brands]].forEach(([key, pool]) => (state[key] || []).forEach(sl => {
     if (!sl || !sl.name || !sl.polarization) return;
     const e = (pool || []).find(x => x.n === sl.name);
@@ -4741,60 +4880,25 @@ function renderHallOfHonorCategory(t) {
   const card = el('div', { class: 'item-card' });
   card.appendChild(el('div', { class: 'card-title-row' }, el('div', { class: 'item-name' }, hallOfHonorCategoryName(cat))));
   card.appendChild(equipFieldLabel('Polarization levels'));
-  card.appendChild(el('div', { class: 'equip-writeup' }, `${t.points} — ${HALL_OF_HONOR_SOURCE_TEXT[cat.key] || 'from your polarized items'}`));
+  const sectionId = HALL_OF_HONOR_SECTION_ID[cat.key];
+  const source = HALL_OF_HONOR_SOURCE_TEXT[cat.key] || 'from your polarized items';
+  card.appendChild(el('div', { class: 'equip-writeup' }, `${t.points} — ${source}`));
   card.appendChild(equipFieldLabel(`Milestone ${t.level} of ${t.total}`));
   card.appendChild(el('div', { class: 'equip-writeup' }, t.level ? polarizationStatsText(t.stats) : 'No milestone reached yet.'));
   if (t.next) card.appendChild(el('p', { class: 'section-desc' }, `Next at ${t.next.points} levels: ${polarizationStatsText(t.next.stats)}`));
+  if (sectionId) {
+    card.appendChild(el('p', { class: 'section-desc' }, el('a', {
+      href: `#${sectionId}`, class: 'equip-collection-link',
+      onclick: (e) => { e.preventDefault(); document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); },
+    }, 'Set polarization')));
+  }
   return card;
-}
-
-function renderPolarizationOwnedCard(x, levels) {
-  const e = x.e;
-  const saved = clampInt((state.polarizationOwned || {})[e.n], 0, POLARIZATION_MAX);
-  const eff = levels[e.n] || 0;
-  const shown = Math.max(saved, eff);
-  const max = Math.max(polarizationMaxLevel(e), shown);
-  const set = (lv) => {
-    const m = Object.assign({}, state.polarizationOwned);
-    if (lv > 0) m[e.n] = lv; else delete m[e.n];
-    state.polarizationOwned = m;
-    saveState();
-    render();
-  };
-  const card = el('div', { class: 'item-card' });
-  card.appendChild(renderCardTitleRow(x.kind, e));
-  card.appendChild(el('div', { class: 'card-badge-row' }, [renderOwnedBadge(shown > 0, (checked) => set(checked ? 1 : 0))]));
-  card.appendChild(el('div', { class: 'card-stepper-row' }, [
-    el('div', { class: 'card-stepper-label' }, 'Polarization'),
-    renderStepper(`polarization-${e.gid}`, shown > 0 ? shown : null, 1, max, set, (v) => `P${v}`),
-  ]));
-  if (eff > saved) card.appendChild(el('div', { class: 'card-info' }, el('div', { class: 'item-effect' }, `Equipped at P${eff} — counts as P${eff}.`)));
-  return card;
-}
-
-function renderPolarizationGroups(container) {
-  container.innerHTML = '';
-  const levels = ownedPolarizationLevels();
-  const q = polarizationSearch.trim().toLowerCase();
-  const byGroup = {};
-  polarizableEntities().forEach(x => {
-    if (q && !x.e.n.toLowerCase().includes(q)) return;
-    (byGroup[polarizationGroupLabel(x)] = byGroup[polarizationGroupLabel(x)] || []).push(x);
-  });
-  ['Heroes', 'SP Brands', 'SS Brands', 'S Brands', 'A Brands', 'Brands'].forEach(label => {
-    const items = byGroup[label];
-    if (!items) return;
-    container.appendChild(el('div', { class: 'tier-group-title' }, label));
-    const grid = el('div', { class: 'card-grid cols-4' });
-    items.slice().sort((a, b) => a.e.n.localeCompare(b.e.n)).forEach(x => grid.appendChild(renderPolarizationOwnedCard(x, levels)));
-    container.appendChild(grid);
-  });
 }
 
 function buildHallOfHonorSection() {
   const wrap = el('div', {});
   wrap.appendChild(el('p', { class: 'section-desc' },
-    'Every polarization level in a category counts towards its Hall of Honor milestones, and each milestone you pass adds its stats — they add up like Fashion Level. CapyDex adds up the levels for you: set polarization on each mount, artifact, relic and capymon card once it reaches max stars or max awakening, and on your heroes and brands below.'));
+    'Every polarization level in a category counts towards its Hall of Honor milestones, and each milestone you pass adds its stats — they add up like Fashion Level. This page only shows the totals: set polarization on each mount, artifact, relic and capymon card once it reaches max stars or max awakening, and on your heroes and brands in Heroes & Brands.'));
 
   const totals = hallOfHonorTotals();
   if (!totals.length) {
@@ -4804,19 +4908,150 @@ function buildHallOfHonorSection() {
     totals.forEach(t => grid.appendChild(renderHallOfHonorCategory(t)));
     wrap.appendChild(grid);
   }
+  return wrap;
+}
 
-  wrap.appendChild(el('div', { class: 'tier-group-title' }, 'Hero & Imprint polarization'));
+/* ============================================================
+   Heroes & Brands (Collection)
+   ============================================================
+   Every hero and brand, grouped Heroes / SP / SS / S / Common Brands (brand
+   group = gid / 100: 64 SP, 63 SS, 62 S, 61 Common). Mark a card owned, then
+   set its quality (from the card's own quality list in the game files,
+   lowest first), its +1/+2 grade at that quality and, once it reaches its
+   unlock grade (Mythic +2; Starforger Immortal +2), its polarization P1–P20.
+   Owned cards are what the Equipment tab's hero/brand slots offer, and their
+   polarization is what Hall of Honor counts. */
+const HERO_BRAND_GROUPS = [
+  { label: 'Heroes', slug: 'heroes', test: (x) => x.kind === 'heroes' },
+  { label: 'SP Brands', slug: 'sp-brands', test: (x) => x.kind === 'brands' && brandGroupNumber(x.e) === 64 },
+  { label: 'SS Brands', slug: 'ss-brands', test: (x) => x.kind === 'brands' && brandGroupNumber(x.e) === 63 },
+  { label: 'S Brands', slug: 's-brands', test: (x) => x.kind === 'brands' && brandGroupNumber(x.e) === 62 },
+  { label: 'Common Brands', slug: 'common-brands', test: (x) => x.kind === 'brands' && brandGroupNumber(x.e) === 61 },
+];
+const heroBrandFilters = { search: '', owned: 'All' };
+filterToggleOpen['heroes-brands'] = false;
+function brandGroupNumber(e) {
+  return Math.floor(Number(e && e.gid) / 100);
+}
+function heroBrandEntities() {
+  return [
+    ...(DB.heroes || []).filter(h => h.n !== 'None').map(e => ({ e, kind: 'heroes' })),
+    ...(DB.brands || []).map(e => ({ e, kind: 'brands' })),
+  ];
+}
+function heroBrandGroupOf(x) {
+  return HERO_BRAND_GROUPS.find(g => g.test(x)) || null;
+}
+// Stats shown on a card at a quality: the flat quality-tier stats.
+function heroBrandQualityStats(e, quality) {
+  const tier = pickLevelTier(e && e.flat_stats_quality_tiers, 'min_quality', quality);
+  return tier ? tier.stats || {} : null;
+}
+function clearAllHeroesBrands() {
+  state.legacyState = {};
+  state.polarizationOwned = {};
+  syncLegacySlots();
+  saveState();
+  render();
+}
+
+function renderHeroBrandCard(x) {
+  const e = x.e;
+  const r = legacyRec(e.n);
+  const owned = !!(r && r.owned);
+  const card = el('div', { class: 'item-card' });
+  card.appendChild(renderCardTitleRow(x.kind, e));
+  card.appendChild(el('div', { class: 'card-badge-row' }, [
+    renderOwnedBadge(owned, (checked) => setLegacyRec(e.n, { owned: checked })),
+  ]));
+  if (!owned) return card;
+
+  const qs = e.q || [];
+  const quality = qs.includes(r.quality) ? r.quality : legacyLowestQuality(e);
+  const plus = clampInt(r.plus, 0, HERO_BRAND_PLUS_MAX);
+
+  // Quality: one dropdown with the card's own qualities (lowest = the game's lowest).
+  const qualitySelect = el('select', { class: 'equip-select', 'aria-label': `${e.n} quality` },
+    qs.map(q => el('option', { value: q, selected: q === quality ? 'true' : null }, q)));
+  qualitySelect.addEventListener('change', (ev) => setLegacyRec(e.n, { quality: ev.target.value }));
+  card.appendChild(el('div', { class: 'card-stepper-row' }, [el('div', { class: 'card-stepper-label' }, 'Quality'), qualitySelect]));
+
+  // +1 / +2 at that quality.
+  card.appendChild(el('div', { class: 'card-stepper-row' }, [
+    el('div', { class: 'card-stepper-label' }, 'Grade'),
+    renderStepper(`legacy-${e.gid}-plus`, plus, 0, HERO_BRAND_PLUS_MAX,
+      (next) => setLegacyRec(e.n, { plus: next }), (v) => `+${v}`),
+  ]));
+
+  // Polarization: P0–P20 once at the unlock grade (Mythic +2 / Immortal +2).
+  const hasPol = polarizationMaxLevel(e) > 0;
+  const unlocked = hasPol && polarizationUnlocked(e, { quality, plus });
+  const pol = unlocked ? clampInt(r.pol, 0, POLARIZATION_MAX) : 0;
+  if (hasPol) {
+    const uq = polarizationUnlockQuality(e);
+    card.appendChild(el('div', { class: 'card-stepper-row' }, [
+      el('div', { class: 'card-stepper-label' }, 'Polarization'),
+      unlocked
+        ? renderStepper(`legacy-${e.gid}-pol`, pol, 0, Math.max(polarizationMaxLevel(e), pol),
+          (next) => setLegacyRec(e.n, { pol: next }), (v) => `P${v}`)
+        : el('div', { class: 'item-effect placeholder' }, `Unlocks at ${uq} +2`),
+    ]));
+  }
+
+  const stats = heroBrandQualityStats(e, quality);
+  if (stats && Object.keys(stats).length) card.appendChild(renderCardInfoBlock('Current Stats', formatStatBlockNodes(stats, true)));
+  const skill = e.quality_effects && e.quality_effects[quality];
+  if (skill) card.appendChild(renderCardInfoBlock(`${quality} Skill`, renderTextWithSkillTags(skill)));
+  if (pol) {
+    const ps = e.polarization_stats && e.polarization_stats[`P${pol}`];
+    const text = (e.polarization_effects || {})[`P${pol}`] || (ps && polarizationStatsText(ps));
+    if (text) card.appendChild(renderCardInfoBlock(`Polarization P${pol}`, renderTextWithSkillTags(text)));
+  }
+  return card;
+}
+
+function renderHeroBrandGroups(container) {
+  container.innerHTML = '';
+  const f = heroBrandFilters;
+  const q = f.search.trim().toLowerCase();
+  const byGroup = {};
+  heroBrandEntities().forEach(x => {
+    if (q && !x.e.n.toLowerCase().includes(q)) return;
+    const owned = legacyIsOwned(x.e.n);
+    if (f.owned === 'Owned' && !owned) return;
+    if (f.owned === 'Not Owned' && owned) return;
+    const g = heroBrandGroupOf(x);
+    if (g) (byGroup[g.slug] = byGroup[g.slug] || []).push(x);
+  });
+  HERO_BRAND_GROUPS.forEach(g => {
+    const items = byGroup[g.slug] || [];
+    // The heading stays even when filtered empty, so the side nav links still land.
+    container.appendChild(el('div', { class: 'tier-group-title', id: `heroes-brands-${g.slug}` }, g.label));
+    if (!items.length) { container.appendChild(el('p', { class: 'section-desc' }, 'No matching cards.')); return; }
+    const grid = el('div', { class: 'card-grid cols-2' });
+    items.slice().sort((a, b) => a.e.n.localeCompare(b.e.n)).forEach(x => grid.appendChild(renderHeroBrandCard(x)));
+    container.appendChild(grid);
+  });
+}
+
+function buildHeroesBrandsSection() {
+  const wrap = el('div', {});
   wrap.appendChild(el('p', { class: 'section-desc' },
-    'Polarization level of every hero and brand you own, equipped or not. A player export fills this in, and equipping a card at a higher level raises it here too.'));
+    'Mark the heroes and brands you own, then set each one\u2019s quality and its +1/+2 grade. Polarization opens at Mythic +2 and counts towards Hall of Honor. Heroes and brands marked as owned here will be selectable in the equipments page.'));
   const toolbar = el('div', { class: 'toolbar toolbar-stacked' });
-  toolbar.appendChild(el('input', {
-    class: 'search-input', type: 'text', placeholder: 'Search heroes & brands…', value: polarizationSearch,
-    oninput: (e) => { polarizationSearch = e.target.value; renderPolarizationGroups(groupsWrap); },
-  }));
+  toolbar.appendChild(el('div', { class: 'toolbar-row' }, [el('input', {
+    class: 'search-input', type: 'text', placeholder: 'Search heroes & brands…', value: heroBrandFilters.search,
+    oninput: (e) => { heroBrandFilters.search = e.target.value; renderHeroBrandGroups(groupsWrap); },
+  })]));
+  const ownedDropdown = renderFilterDropdown('Owned', ['All', 'Owned', 'Not Owned'], heroBrandFilters.owned, (v) => {
+    heroBrandFilters.owned = v;
+    renderHeroBrandGroups(groupsWrap);
+  });
+  toolbar.appendChild(renderFilterToggleSection('heroes-brands', el('div', { class: 'filter-row-dropdowns' }, [ownedDropdown])));
   wrap.appendChild(toolbar);
   const groupsWrap = el('div', {});
   wrap.appendChild(groupsWrap);
-  renderPolarizationGroups(groupsWrap);
+  renderHeroBrandGroups(groupsWrap);
   return wrap;
 }
 
@@ -5740,68 +5975,56 @@ function hasRealPolarization(entity) {
   return Object.values(entity.polarization_effects || {}).some(v => v != null);
 }
 
+// Same pattern as deployed mounts/artifacts: the slot offers only cards
+// marked owned in Collection > Heroes & Brands, and shows that card's
+// quality, grade and polarization from there (read-only here).
 function renderHeroOrBrandCard(kind, slotIndex) {
   const isHero = kind === 'hero';
   const s = isHero ? state.heroSlots[slotIndex] : state.brandSlots[slotIndex];
   const all = isHero ? (DB.heroes || []).filter(h => h.n !== 'None') : (DB.brands || []);
-  const classify = isHero ? classifyHero : classifyBrand;
-  const groupOrder = isHero ? ['S Heroes', 'Basic Heroes', 'Inheritance Heroes'] : ['SS Brands', 'S Brands', 'Basic Brands'];
+  const ownedAll = all.filter(o => legacyIsOwned(o.n)).sort((a, b) => a.n.localeCompare(b.n));
 
-  // Hide non-allowed Inheritance Heroes entirely — future-proofed even
-  // though every Inheritance-classified hero we have today is allowed.
-  let options = isHero
-    ? all.filter(h => classify(h.n) !== 'Inheritance Heroes' || INHERITANCE_HERO_NAMES.has(h.n))
-    : all;
+  // A card can't sit in two slots of the same kind — once it's chosen
+  // somewhere, it drops out of the other slots' lists (the current slot's
+  // own pick stays visible).
+  const slots = isHero ? state.heroSlots : state.brandSlots;
+  const takenElsewhere = new Set(slots.filter((slot, i) => i !== slotIndex && slot && slot.name).map(slot => slot.name));
+  const options = ownedAll.filter(o => !takenElsewhere.has(o.n));
 
-  // Brands can't be equipped twice across the 4 slots — once one's
-  // chosen somewhere, it drops out of every other slot's dropdown. Not
-  // applied to Heroes here since she asked specifically about Brands;
-  // the current slot's own selection stays visible/re-selectable, since
-  // this only excludes a name claimed by a DIFFERENT slot index.
-  if (!isHero) {
-    const takenElsewhere = new Set(
-      state.brandSlots
-        .filter((slot, i) => i !== slotIndex && slot.name)
-        .map(slot => slot.name)
-    );
-    options = options.filter(o => !takenElsewhere.has(o.n));
-  }
-
-  const entity = options.find(x => x.n === s.name);
+  const entity = options.find(x => x.n === s.name) || null;
+  const rec = entity ? legacyRec(entity.n) : null;
   const label = isHero ? `Hero ${slotIndex + 1}` : `Brand ${slotIndex + 1}`;
   const imgKind = isHero ? 'heroes' : 'brands';
 
-  const card = el('div', { class: 'item-card equip-card--hero-brand' });
+  const card = el('div', { class: 'item-card equip-card--hero-brand equip-card--pulled' });
   card.appendChild(renderEquipHeader(imgKind, entity, label));
 
+  const link = el('a', {
+    href: '#', class: 'equip-collection-link',
+    onclick: (e) => { e.preventDefault(); goToCollectionSection('heroes-brands'); },
+  }, 'here');
+  card.appendChild(el('p', { class: 'equip-prefill-note' }, ['Information prefilled from your Collections. To update it, please change it ', link, '.']));
+
   card.appendChild(equipFieldLabel(label));
-  const byGroup = {};
-  options.forEach(o => { (byGroup[classify(o.n)] = byGroup[classify(o.n)] || []).push(o); });
-  const sortedOptions = groupOrder.filter(g => byGroup[g]).flatMap(g => byGroup[g]);
-  const optionLabel = (o) => o.n;
+  if (!ownedAll.length) {
+    card.appendChild(el('div', { class: 'equip-writeup' },
+      `You haven't marked any ${isHero ? 'heroes' : 'brands'} as owned in Collection yet.`));
+    return card;
+  }
 
   card.appendChild(renderSearchCombo({
-    value: entity ? optionLabel(entity) : '',
-    options: sortedOptions.map(optionLabel),
+    value: entity ? entity.n : '',
+    options: options.map(o => o.n),
     placeholder: `Search ${isHero ? 'heroes' : 'brands'}…`,
     getImage: (name) => {
-      const o = sortedOptions.find(x => optionLabel(x) === name);
+      const o = options.find(x => x.n === name);
       return o ? itemImagePath(imgKind, o) : null;
     },
-    onSelect: (chosenLabel) => {
-      const newEntity = sortedOptions.find(o => optionLabel(o) === chosenLabel);
-      if (!newEntity) return;
-      s.name = newEntity.n;
-      // Inheritance Heroes default to Rare, not the usual highest-available —
-      // they're the low-investment tier tied to the inheritance tree, so
-      // assuming Mythic like everything else doesn't fit.
-      if (classify(newEntity.n) === 'Inheritance Heroes' && (newEntity.q || []).includes('Rare')) {
-        s.quality = 'Rare';
-      } else {
-        s.quality = newEntity.q && newEntity.q.length ? newEntity.q[newEntity.q.length - 1] : '';
-      }
-      s.plus = s.quality === polarizationUnlockQuality(newEntity) ? 2 : 0;
-      s.polarization = 0;
+    onSelect: (name) => {
+      const picked = options.find(o => o.n === name);
+      if (!picked) return;
+      s.name = picked.n;
+      syncLegacySlots();
       saveState();
       render();
     },
@@ -5815,54 +6038,30 @@ function renderHeroOrBrandCard(kind, slotIndex) {
     },
   }));
 
-  if (!entity) return card;
+  if (!entity || !rec) return card;
 
+  const quality = rec.quality || legacyLowestQuality(entity);
+  const plus = clampInt(rec.plus, 0, HERO_BRAND_PLUS_MAX);
   card.appendChild(equipFieldLabel('Quality'));
-  const qualOpts = qualityGradeOptions(entity);
-  const curQual = qualityGradeValue(entity, s);
-  const qualitySelect = el('select', { class: 'equip-select', disabled: qualOpts.length ? null : 'true' },
-    qualOpts.length
-      ? qualOpts.map(o => el('option', { value: o.value, selected: o.value === curQual ? 'true' : null }, o.label))
-      : [el('option', { value: '' }, '—')]);
-  qualitySelect.addEventListener('change', (e) => { applyQualityGradeValue(s, e.target.value); saveState(); render(); });
-  card.appendChild(qualitySelect);
+  card.appendChild(el('div', { class: 'equip-prominent-value' }, plus ? `${quality} +${plus}` : quality));
 
-  const showPolarization = hasRealPolarization(entity);
-  if (showPolarization) {
-    const isMythic = polarizationUnlocked(entity, s); // Mythic +2 and up
+  if (polarizationMaxLevel(entity) > 0) {
+    const pol = legacyEffectivePol(entity, rec);
+    const unlocked = polarizationUnlocked(entity, { quality, plus });
     card.appendChild(equipFieldLabel('Polarization'));
-    const polOpts = polarizationLevelOptions(entity, s.polarization);
-    const polSelect = el('select', { class: 'equip-select', disabled: isMythic ? null : 'true' }, [
-      el('option', { value: '0', selected: !isMythic || s.polarization === 0 ? 'true' : null }, 'Not Polarised'),
-      ...polOpts.map(p => el('option', { value: String(p), selected: isMythic && p === s.polarization ? 'true' : null }, `P${p}`)),
-    ]);
-    polSelect.addEventListener('change', (e) => {
-      s.polarization = parseInt(e.target.value, 10);
-      // An equipped card is an owned card: keep the Collection's owned list in step.
-      if (s.polarization > (Number((state.polarizationOwned || {})[entity.n]) || 0)) {
-        state.polarizationOwned = Object.assign({}, state.polarizationOwned, { [entity.n]: s.polarization });
-      }
-      saveState(); render();
-    });
-    card.appendChild(polSelect);
-    if (!isMythic) card.appendChild(el('p', { class: 'section-desc' }, `Polarization unlocks at ${polarizationUnlockQuality(entity)} +2.`));
+    card.appendChild(el('div', { class: 'equip-prominent-value' }, unlocked ? (pol ? `P${pol}` : 'Not Polarised') : '—'));
+    if (!unlocked) card.appendChild(el('p', { class: 'section-desc' }, `Polarization unlocks at ${polarizationUnlockQuality(entity)} +2.`));
   }
 
-  if (entity.quality_effects && s.quality) {
-    const text = entity.quality_effects[s.quality];
-    if (text) {
-      card.appendChild(equipFieldLabel(`${s.quality} Skill`));
-      card.appendChild(el('div', { class: 'equip-writeup' }, renderTextWithSkillTags(text)));
-    }
+  const stats = heroBrandQualityStats(entity, quality);
+  if (stats && Object.keys(stats).length) card.appendChild(renderCardInfoBlock('Current Stats', formatStatBlockNodes(stats, true)));
+  const skill = entity.quality_effects && entity.quality_effects[quality];
+  if (skill) card.appendChild(renderCardInfoBlock(`${quality} Skill`, renderTextWithSkillTags(skill)));
+  const pol = legacyEffectivePol(entity, rec);
+  if (pol) {
+    const text = (entity.polarization_effects || {})[`P${pol}`];
+    if (text) card.appendChild(renderCardInfoBlock(`P${pol} Bonus`, renderTextWithSkillTags(text)));
   }
-  if (showPolarization && polarizationUnlocked(entity, s) && s.polarization > 0) {
-    const text = entity.polarization_effects[`P${s.polarization}`];
-    if (text) {
-      card.appendChild(equipFieldLabel(`P${s.polarization} Bonus`));
-      card.appendChild(el('div', { class: 'equip-writeup' }, renderTextWithSkillTags(text)));
-    }
-  }
-
   return card;
 }
 
@@ -6988,6 +7187,7 @@ function renderGemSlot(slotId, slotIdx, slotState, options, allSlots) {
 let scrollObserver;
 
 function render() {
+  migrateLegacyToCollection();
   root.innerHTML = '';
   if (scrollObserver) { scrollObserver.disconnect(); scrollObserver = null; }
 
@@ -7119,6 +7319,8 @@ function clearAllCollection() {
   clearAllMountsOrArtifacts('artifacts');
   state.fashionLevel = 0;
   state.polarizationOwned = {};
+  state.legacyState = {};
+  syncLegacySlots();
   state.relicPolarization = {};
   state.capymon = {};
   state.homestead = {};
