@@ -3415,7 +3415,7 @@ function convertPlayerExport(exp) {
 
   // ---- Equipment: item, quality, surpass, psionics, gems ----
   next.equipment = {};
-  let nGear = 0;
+  let nGear = 0, nPsiUnknown = 0;
   (exp.gear || []).forEach(g => {
     const slotDef = EQUIPMENT_SLOTS.find(s => s.id === g.slot);
     if (!slotDef) return notes.push(`Unknown gear slot “${g.slot}” skipped.`);
@@ -3442,6 +3442,7 @@ function convertPlayerExport(exp) {
       const group = Number(p.id) % 10000;
       const opt = psiList.find(o => Number(o.gid) === group);
       if (!opt) { miss('Psionics', `${p.name} (${slotDef.label})`, p.id); return { stat: '', val: 0 }; }
+      if (p.valueKnown === false) nPsiUnknown++;
       return { stat: opt.c, val: Number(p.value) || 0 };
     });
 
@@ -3459,6 +3460,7 @@ function convertPlayerExport(exp) {
     nGear++;
   });
   counts.push(['Equipment pieces', nGear]);
+  if (nPsiUnknown) notes.push(`${nPsiUnknown} psionic value${nPsiUnknown === 1 ? '' : 's'} not in this export; set to 0 — please fill ${nPsiUnknown === 1 ? 'it' : 'them'} in.`);
 
   // ---- Pets: the 3 deployed, with their active trait set + armament ----
   const petByGid = byGid(DB.pets);
@@ -3531,14 +3533,27 @@ function convertPlayerExport(exp) {
     const entry = byGid(list).get(Number(ref.id));
     if (!entry) { if (!quiet) miss(label, ref.name, ref.id); return { name: '', quality: '', polarization: 0 }; }
     const o = legOwned.get(Number(ref.id)) || {};
-    const grade = clampInt(o.grade, 1, 10);
     const qList = entry.q || [];
+    const pol = clampInt(o.polarize, 0, POLARIZATION_MAX);
+    // Newer exports give the exact quality and +N, so nothing is estimated.
+    if (o.quality) {
+      let quality = qList.find(q => q === o.quality || q.split('/').includes(o.quality));
+      if (!quality) {
+        quality = qList[0];
+        if (!quiet) notes.push(`${entry.n} is ${o.quality} in game, but CapyDex lists it from ${quality} up; set to ${quality}.`);
+      }
+      return { name: entry.n, quality: quality || '', plus: clampInt(o.plus, 0, HERO_BRAND_PLUS_MAX), polarization: pol };
+    }
+    if (o.grade == null) {
+      if (!quiet) notes.push(`${entry.n}: this export doesn’t say its quality; set to ${qList[0]} — please check it.`);
+      return { name: entry.n, quality: qList[0] || '', plus: 0, polarization: pol };
+    }
+    const grade = clampInt(o.grade, 1, 10);
     let quality = LEGACY_QUALITY_STEPS[Math.ceil(grade / 2) - 1];
     if (grade >= 10 || !qList.includes(quality)) {
       quality = grade >= 10 ? qList[qList.length - 1] : (qList.includes(quality) ? quality : qList[0]);
     }
     if (grade < 10 && !quiet) notes.push(`${entry.n} is grade ${grade} in game; set to ${quality} — please check it.`);
-    const pol = clampInt(o.polarize, 0, POLARIZATION_MAX);
     // Polarization only unlocks at Mythic +2, so a polarized card is at least
     // that; the export's grade doesn't say +1/+2 otherwise (left at +0).
     const plus = pol > 0 && quality === polarizationUnlockQuality(entry) ? 2 : 0;
@@ -5118,8 +5133,8 @@ function buildCapymonSectionContent() {
                        (card.deploy_fdr_by_star && card.deploy_fdr_by_star.some(v => v));
 
     const cardEl = el('div', { class: 'item-card' });
-    // The 4th digit of a capymon's gid is its rarity: 3 Rare, 4 Epic, 5 Legendary, 6 Mythic.
-    cardEl.appendChild(renderCardTitleRow('capymon', card, ({ 3: 'Rare', 4: 'Epic', 5: 'Legendary' })[Math.floor(card.gid / 100) % 10] || 'Mythic'));
+    // Capymon cards are all Mythic (see header comment above).
+    cardEl.appendChild(renderCardTitleRow('capymon', card, 'Mythic'));
 
     cardEl.appendChild(el('div', { class: 'card-badge-row' }, [
       renderOwnedBadge(st.owned, (checked) => {
