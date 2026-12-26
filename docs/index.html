@@ -2903,7 +2903,7 @@ function exportSaveData() {
      totals.breakdown    per stat: where the total comes from
    Reading an export back in ignores these blocks (EXPORT_META_KEYS). */
 const EXPORT_SCHEMA_VERSION = 2;
-const EXPORT_GAME_VERSION = '1.9.6';
+const EXPORT_GAME_VERSION = '1.9.11';
 const EXPORT_META_KEYS = ['schema_version', 'game_version', 'generated_at', 'totals'];
 // CapyDex labels that are the same game attribute as another label.
 const EXPORT_LABEL_MERGE = { 'Global HP': 'Global HP%' };
@@ -4224,14 +4224,14 @@ function renderRarityTag(tier) {
 // all, Mounts/Artifacts' tier can be missing on some items) to skip the
 // Tag cleanly rather than render one with an undefined label.
 // Unreleased items: an entry can carry `release: "YYYY-MM-DD"` (the game's
-// unlock date). Until that date (the viewer's local date), its card shows
-// an "Unreleased" tag next to the rarity Tag. The tag drops off by itself
-// on the day, with no data change needed.
+// unlock date). Until the server resets into that date (00:00 UTC, 8 AM in
+// Singapore), its card shows an "Unreleased" tag next to the rarity Tag.
+// The tag drops off by itself at that reset, at the same moment for every
+// viewer, with no data change needed.
 function isUnreleased(item) {
   if (!item || typeof item.release !== 'string') return false;
-  const d = new Date();
-  const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  return today < item.release;
+  const serverDate = new Date().toISOString().slice(0, 10); // always UTC
+  return serverDate < item.release;
 }
 function formatReleaseDate(iso) {
   const [y, m, day] = iso.split('-').map(Number);
@@ -8734,6 +8734,16 @@ const RELIC_KEY_TO_LABEL = {
 function gemNameBase(name) {
   return name.replace(/\+?\d+(\.\d+)?%?/g, '+X').trim();
 }
+// Every Transcendent (8) and Peerless (9) gem carries a second stat, set
+// only by its slot and tier, on top of its own effect (the game's gem
+// screen lists it as "Gem Attribute"). Lower tiers have none. Values from
+// the game's gem table, 1.9.6 and 1.9.11.
+const GEM_TIER_STATS = {
+  weapon: { 8: { 'Global ATK': 3 }, 9: { 'Global ATK': 5 } },
+  armor: { 8: { 'Global HP%': 3 }, 9: { 'Global HP%': 5 } },
+  ring: { 8: { 'Global ATK': 1.5, 'Global HP%': 1.5 }, 9: { 'Global ATK': 2.5, 'Global HP%': 2.5 } },
+  accessory: { 8: { 'Global HP%': 3 }, 9: { 'Global HP%': 5 } },
+};
 const GEM_NAME_TO_LABEL = {
   'Basic Attack Damage Boost +X': 'Basic ATK DMG', 'Basic Attack Damage Reduction +X': 'Basic ATK DMG Reduction',
   'Combo Damage Boost +X': 'Combo DMG', 'Combo Damage Reduction +X': 'Combo DMG Reduction',
@@ -9859,6 +9869,8 @@ Object.entries(stackingStats || {}).forEach(([key, cfg]) => {
       if (!slot.gemId) return;
       const meta = gemOptions.find(o => o.id === slot.gemId);
       if (!meta) return;
+      // Counts for every gem, including ones whose own effect has no label.
+      Object.entries((GEM_TIER_STATS[slotDef.gemKey] || {})[slot.tier] || {}).forEach(([l, v]) => add(l, v, `${slotDef.label} gem (tier bonus)`));
       const base = gemNameBase(meta.n);
       const label = GEM_NAME_TO_LABEL[base];
       if (!label) return;
